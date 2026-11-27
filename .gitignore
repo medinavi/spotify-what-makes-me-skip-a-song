@@ -1,0 +1,14 @@
+# Personal listening data is kept out of this repository
+*.json
+*.csv
+Spotify Extended Streaming History/
+my_spotify_data/
+
+# System and editor files
+.DS_Store
+.ipynb_checkpoints/
+.Rhistory
+.RData
+.Rproj.user/
+*_cache/
+*_files/

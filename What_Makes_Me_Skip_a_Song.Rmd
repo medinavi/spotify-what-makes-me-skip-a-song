@@ -1,0 +1,435 @@
+---
+title: "What Makes Me Skip a Song?"
+subtitle: |
+  | A ten-year case study of my own Spotify listening
+  | DABN19 Data Visualization, Final Project
+author: "Vivian Medina"
+date: "`r Sys.Date()`"
+papersize: a4
+geometry: margin=4cm
+colorlinks: true
+header-includes:
+  - \usepackage{booktabs}
+  - \usepackage{float}
+output:
+  pdf_document:
+    number_sections: true
+---
+
+```{r setup, include = FALSE}
+knitr::opts_chunk$set(
+  echo       = FALSE,
+  warning    = FALSE,
+  message    = FALSE,
+  fig.align  = "center",
+  fig.width  = 5.1,
+  fig.height = 2.8,
+  fig.pos    = "H"       # keep figures next to the text that discusses them
+)
+
+library(tidyverse)
+library(lubridate)
+
+theme_set(
+  theme_minimal(base_size = 10) +
+    theme(
+      panel.grid.minor = element_blank(),
+      legend.position  = "top",
+      legend.title     = element_text(size = 9),
+      strip.text       = element_text(face = "bold")
+    )
+)
+
+options(digits = 3, width = 63)
+
+# Colors (one hue per category, used consistently in all figures)
+device_colors <- c(phone = "#006AA7", computer = "#E5A100", "smart speaker" = "#2E9E6B")
+blue  <- "#006AA7"
+amber <- "#E5A100"
+```
+
+```{r data}
+# ---- Read the data and convert UTC time stamps to local time -------------
+raw <- read_csv("spotify_streaming_history.csv", show_col_types = FALSE)
+
+tz_lookup <- c(
+  BR = "America/Sao_Paulo", SE = "Europe/Stockholm", GB = "Europe/London",
+  CL = "America/Santiago", ES = "Europe/Madrid", PT = "Europe/Lisbon",
+  IT = "Europe/Rome", NL = "Europe/Amsterdam", BE = "Europe/Brussels",
+  PL = "Europe/Warsaw", AT = "Europe/Vienna", FR = "Europe/Paris",
+  LU = "Europe/Luxembourg", DE = "Europe/Berlin",
+  AR = "America/Argentina/Buenos_Aires"
+)
+
+music <- raw |>
+  filter(content == "music") |>
+  mutate(
+    ts = ymd_hms(ts),
+    tz = coalesce(tz_lookup[country], "UTC")
+  ) |>
+  group_by(tz) |>
+  mutate(
+    hour = hour(with_tz(ts, first(tz))),
+    wday = wday(with_tz(ts, first(tz)), label = TRUE, week_start = 1,
+                locale = "C"),
+    date = as_date(with_tz(ts, first(tz)))
+  ) |>
+  ungroup() |>
+  arrange(ts) |>
+  mutate(
+    year    = year(date),
+    skip    = reason_end == "fwdbtn",
+    seconds = ms_played / 1000,
+    song    = paste(artist, track, sep = " - "),
+    start   = case_when(
+      reason_start == "clickrow"  ~ "Chosen by me",
+      reason_start == "trackdone" ~ "Previous song ended",
+      reason_start == "fwdbtn"    ~ "I skipped the previous song",
+      reason_start == "backbtn"   ~ "I went back to it",
+      TRUE                        ~ "Other (app opened, play button)"
+    ),
+    end = case_when(
+      reason_end == "trackdone" ~ "Played to the end",
+      reason_end == "fwdbtn"    ~ "Skipped",
+      reason_end == "backbtn"   ~ "Went back",
+      TRUE                      ~ "Stopped or app closed"
+    )
+  )
+
+# ---- Exposure measures for each song -------------------------------------
+music <- music |>
+  group_by(song) |>
+  mutate(
+    real_play    = seconds >= 30,
+    prior_plays  = cumsum(real_play) - real_play,
+    hours_since  = as.numeric(difftime(ts, lag(ts), units = "hours"))
+  ) |>
+  ungroup()
+
+# Songs that came on by themselves on the phone: here a skip is a clear
+# "not now", not a side effect of searching for something else
+autoplay <- music |>
+  filter(reason_start == "trackdone", device == "phone")
+
+# ---- Listening sessions, defined as in Brost et al. (2019) -----------------
+# A new session starts when more than 60 seconds pass between the end of one
+# song and the start of the next (start = end time minus time played)
+sessions <- music |>
+  mutate(start_time = ts - milliseconds(ms_played),
+         gap        = as.numeric(difftime(start_time, lag(ts), units = "secs")),
+         new        = is.na(gap) | gap > 60,
+         session    = cumsum(new)) |>
+  group_by(session) |>
+  mutate(position = row_number(), length = n()) |>
+  ungroup() |>
+  mutate(length_group = cut(length, breaks = c(0, 4, 9, 20, 50, Inf),
+                            labels = c("1-4", "5-9", "10-20", "21-50", "51+")))
+
+n_sessions     <- n_distinct(sessions$session)
+median_session <- median(count(sessions, session)$n)
+len_rates      <- sessions |>
+  group_by(length_group) |>
+  summarise(rate = mean(skip)) |>
+  deframe()
+
+session_rates <- sessions |>
+  filter(length_group != "1-4", position <= 20) |>
+  group_by(length_group, position) |>
+  summarise(rate = mean(skip), .groups = "drop")
+
+n_records <- nrow(raw)
+n_music   <- nrow(music)
+skip_rate <- mean(music$skip)
+```
+
+# Introduction
+
+Streaming services learn from what we *do not* want to hear. A skip is one of the clearest signals a listener can send, since it means that a song was offered and rejected. Understanding when and why skips happen is therefore central to how music platforms evaluate their recommendations. Public data sets rarely allow this question to be studied for a single listener over a long period, but every Spotify user can request their own complete listening history.
+
+Spotify itself has studied skips at scale. Brost, Mehrotra and Jehan (2019) released about 160 million anonymized listening sessions for a skip prediction challenge. Their sessions are short, at most 20 songs, and cannot be followed over time. My data are the opposite, as they come from a single listener but cover ten years of continuous history. This allows me to check whether their findings also hold for one person, and to ask questions that session data cannot answer, such as whether I get tired of a song over months.
+
+This report uses my own history as a case study to answer the research question **what makes me skip a song?** To answer it, I first look at how my skipping changed over time and at the context of each play, such as the time of day, the device and shuffle mode. I then examine how the song started and how skipping develops within a listening session, and finally whether I get tired of songs after hearing them many times.
+
+## Data
+
+The data set is my *Extended Streaming History*, which any Spotify user can request from the Privacy settings of their account. It is delivered as JSON files with one record per play (Spotify, n.d.). I combined the files into a single CSV file, removed fields that identify me (such as the IP address), and grouped the raw device descriptions into four device types. The resulting file, `spotify_streaming_history.csv`, contains `r format(n_records, big.mark = ",")` plays from May 2016 to September 2026 and the variables in Table 1.
+
+```{r variables}
+tribble(
+  ~Variable, ~Type, ~Values,
+  "ts", "date-time (to the second)", "time the play ended, in UTC",
+  "ms_played", "count (milliseconds)", "0 to about 8.4 million (2 h 20 min)",
+  "country", "nominal", "17 country codes",
+  "content", "nominal (2 levels)", "music, podcast",
+  "artist, track, album", "nominal", "about 7,100 artists, 21,000 titles",
+  "podcast", "nominal (44 levels)", "podcast show",
+  "device", "nominal (4 levels)", "phone, computer, smart speaker, unknown",
+  "reason_start", "nominal (10 levels)", "e.g. clickrow, trackdone, fwdbtn",
+  "reason_end", "nominal (10 levels)", "e.g. trackdone, fwdbtn, endplay",
+  "shuffle", "binary", "shuffle mode on or off",
+  "skipped", "binary", "Spotify's skip flag (only from 2022)",
+  "offline", "binary", "played from downloaded files or not"
+) |>
+  knitr::kable(
+    format   = "latex",
+    caption  = "Variables in the data set.",
+    booktabs = TRUE,
+    linesep  = ""
+  )
+```
+
+I analyze only the `r format(n_music, big.mark = ",")` music plays. Spotify's own `skipped` flag is only filled in from 2022 onwards, so I define a **skip** as a play that ended because I pressed the "next" button (`reason_end` equal to `fwdbtn`). This definition is available for all ten years. Time stamps are converted from UTC to local time using the country of each play. From these variables I derive the hour and weekday of each play, the number of earlier plays of the same song, and the time since the song was last played.
+
+# Analysis
+
+## Skipping over time
+
+Overall, `r scales::percent(skip_rate, accuracy = 1)` of my music plays end with a skip. Figure 1 shows that this share depends strongly on the device and has changed over the years. On my phone, I skipped around a third of all songs between 2018 and 2021, but only between a fifth and a quarter from 2023 onwards. On the computer and on the smart speaker, skipping is rare in every year, below 10%.
+
+```{r fig-year, fig.cap = "Skip rate per year and device. Point size shows the number of plays. Device-years with fewer than 200 plays are not shown, which leaves the computer and the smart speaker with only a few years of data.", fig.height = 2.6}
+year_rates <- music |>
+  filter(device != "unknown") |>
+  group_by(year, device) |>
+  summarise(rate = mean(skip), n = n(), .groups = "drop") |>
+  filter(n >= 200)
+
+# Label the end of each line segment instead of using a color legend
+line_labels <- year_rates |>
+  arrange(device, year) |>
+  group_by(device) |>
+  filter(lead(year, default = Inf) != year + 1) |>   # last year of each run
+  ungroup() |>
+  # the smart speaker label goes above its short line, so it does not touch
+  # the computer line below it
+  mutate(x_label = if_else(device == "smart speaker", year - 0.5, year + 0.25),
+         y_label = if_else(device == "smart speaker", rate + 0.035, rate),
+         hjust   = if_else(device == "smart speaker", 0.5, 0))
+
+year_rates |>
+  complete(year = 2016:2026, device) |>     # missing years break the lines
+  ggplot(aes(year, rate, color = device)) +
+  geom_line(linewidth = 0.6) +
+  geom_point(aes(size = n), na.rm = TRUE) +
+  geom_text(data = line_labels,
+            aes(x = x_label, y = y_label, label = device, hjust = hjust),
+            size = 3.2, color = "grey20") +
+  scale_color_manual(values = device_colors, guide = "none") +
+  scale_size_area(max_size = 3.5, name = "number of plays",
+                  labels = scales::label_comma()) +
+  scale_x_continuous(breaks = 2016:2026,
+                     expand = expansion(add = c(0.3, 1.9))) +
+  scale_y_continuous(labels = scales::label_percent(),
+                     limits = c(0, 0.4), breaks = seq(0, 0.4, 0.1)) +
+  labs(x = "year", y = "share of plays skipped") +
+  theme(panel.grid.major.x = element_blank())
+```
+
+Device-years with fewer than 200 plays are left out because a skip rate based on so few plays is unstable. With 200 plays, the 95% confidence interval of a rate around 7% is already about $\pm$ 3.5 percentage points, and with the 25 computer plays of 2019 it would be about $\pm$ 10 points.
+
+The gap between devices is probably partly a matter of interface. On the phone the "next" button is always one tap away, while on the computer and the smart speaker the music tends to play in the background.
+
+## The context of a play
+
+Figure 2 shows when skipping happens. The skip rate is highest early in the morning and in the early evening on weekdays, around 7–8 and 18–19, and lowest in the middle of the day. These hours match typical commuting times, when listening happens on the move. During the night there are few plays, so the rates in those cells are less reliable. I use a heatmap because weekday and hour are both ordered and the interest lies in their joint pattern, which separate line charts would split apart. Since the skip rate is an ordered quantity, a single blue scale from light to dark is used.
+
+```{r fig-heat, fig.cap = "Skip rate by weekday and hour of the day (local time), for all music plays. Cells with fewer than 100 plays are shown in gray.", fig.height = 2.4}
+music |>
+  group_by(wday, hour) |>
+  summarise(rate = mean(skip), n = n(), .groups = "drop") |>
+  mutate(rate = if_else(n < 100, NA_real_, rate)) |>
+  ggplot(aes(hour, fct_rev(wday), fill = rate)) +
+  geom_tile(color = "white", linewidth = 0.4) +
+  scale_fill_gradient(low = "#F1F6FB", high = "#00385A",
+                      labels = scales::label_percent(),
+                      na.value = "grey85", name = "skip rate") +
+  scale_x_continuous(breaks = seq(0, 21, 3),
+                     labels = sprintf("%02d:00", seq(0, 21, 3)),
+                     expand = c(0, 0)) +
+  labs(x = "hour of the day", y = "day of the week") +
+  theme(panel.grid = element_blank(),
+        legend.position = "right",
+        legend.key.height = unit(0.5, "cm"))
+```
+
+Shuffle mode is another part of the context. In Figure 3, the skip rate is higher with shuffle on than with shuffle off, and this holds on every device. With shuffle, I hand control to the algorithm, and I correct it more often. The smaller samples for the computer and smart speaker give wider confidence intervals, but the direction is the same. I chose a dot plot with confidence intervals instead of bars because the groups differ in size by a factor of more than 100, and the intervals show which differences can be trusted.
+
+```{r fig-shuffle, fig.cap = "Skip rate by device and shuffle mode, with 95% confidence intervals. The numbers show how many plays each estimate is based on.", fig.height = 2.2}
+music |>
+  filter(device != "unknown") |>
+  group_by(device, shuffle) |>
+  summarise(rate = mean(skip), n = n(), .groups = "drop") |>
+  mutate(
+    se      = sqrt(rate * (1 - rate) / n),
+    shuffle = if_else(shuffle, "on", "off"),
+    device  = fct_reorder(device, rate)
+  ) |>
+  ggplot(aes(rate, device, color = shuffle)) +
+  geom_linerange(aes(xmin = rate - 1.96 * se, xmax = rate + 1.96 * se),
+                 position = position_dodge(width = 0.5), linewidth = 0.6) +
+  geom_point(position = position_dodge(width = 0.5), size = 2) +
+  geom_text(aes(label = scales::comma(n)), size = 2.8,
+            position = position_dodge(width = 0.5), vjust = -0.9,
+            show.legend = FALSE) +
+  scale_color_manual(values = c("off" = "grey55", "on" = blue),
+                     name = "shuffle mode") +
+  scale_x_continuous(labels = scales::label_percent(),
+                     limits = c(0, 0.4)) +
+  labs(x = "share of plays skipped", y = "device")
+```
+
+## How the song started
+
+The strongest single predictor of a skip is how the song started (Figure 4). When I chose a song myself, I skipped it only 5% of the time; instead, these plays often end with me stopping the music. When a song came on by itself after the previous one ended, 12% were skipped. But when the song came on *because I had just skipped the previous one*, two out of three were skipped again. Showing each bar as 100% makes these compositions comparable even though the groups differ greatly in size. Skips come in chains, which matches Brost et al. (2019), who report that skips within a session are correlated with earlier skips.
+
+```{r fig-start, fig.cap = "How plays ended, by how they started. Each bar sums to 100%; the numbers give the share of skipped plays.", fig.height = 2.7}
+start_levels <- c("Chosen by me", "Other (app opened, play button)",
+                  "Previous song ended", "I went back to it",
+                  "I skipped the previous song")
+end_colors <- c("Played to the end" = "#B9D3E8", "Stopped or app closed" = "grey80",
+                "Went back" = "grey60", "Skipped" = blue)
+
+start_end <- music |>
+  count(start, end) |>
+  group_by(start) |>
+  mutate(share = n / sum(n)) |>
+  ungroup() |>
+  mutate(start = factor(start, levels = rev(start_levels)),
+         end   = factor(end, levels = rev(names(end_colors))))
+
+ggplot(start_end, aes(share, start, fill = end)) +
+  geom_col(width = 0.7) +
+  geom_text(aes(label = if_else(end == "Skipped",
+                                scales::percent(share, accuracy = 1), "")),
+            position = position_stack(vjust = 0.5),
+            color = "white", size = 2.9, fontface = "bold") +
+  scale_fill_manual(values = end_colors, breaks = names(end_colors),
+                    name = "how the play ended") +
+  scale_x_continuous(labels = scales::label_percent(),
+                     expand = expansion(mult = c(0, 0.02))) +
+  labs(x = "share of plays", y = "how the song started") +
+  guides(fill = guide_legend(nrow = 2, title.position = "top")) +
+  theme(legend.justification = "left")
+```
+
+Figure 5 suggests that these are two different kinds of skips. After a skip, the next song is typically abandoned within two seconds, which suggests that I am browsing for something rather than listening. When a song comes on by itself, the typical skip comes after around half a minute, which looks more like a decision that I do not want to hear this song now. A logarithmic scale is needed here, since skip times range from a fraction of a second to several minutes.
+
+```{r fig-seconds, fig.cap = "How long a song played before I skipped it (logarithmic scale), for the two most common ways a song starts. Dashed lines mark the medians. Skips after less than 0.1 seconds are left out.", fig.height = 2.5}
+skip_time <- music |>
+  filter(skip, seconds >= 0.1,
+         start %in% c("I skipped the previous song", "Previous song ended"))
+
+medians <- skip_time |>
+  group_by(start) |>
+  summarise(med = median(seconds))
+
+ggplot(skip_time, aes(seconds, fill = start, color = start)) +
+  geom_density(alpha = 0.35, linewidth = 0.5, adjust = 1.2) +
+  geom_vline(data = medians, aes(xintercept = med, color = start),
+             linetype = "dashed", show.legend = FALSE) +
+  scale_x_log10(breaks = c(0.1, 1, 3, 10, 30, 100, 300),
+                labels = c("0.1", "1", "3", "10", "30", "100", "300")) +
+  scale_fill_manual(values = c(blue, amber), name = "song started because:") +
+  scale_color_manual(values = c(blue, amber), name = "song started because:") +
+  labs(x = "seconds played before the skip", y = "density")
+```
+
+## Skipping within a listening session
+
+To compare my listening with Spotify's study more directly, I split my plays into sessions in the same way as Brost et al. (2019). A new session therefore starts whenever more than 60 seconds pass between the end of one song and the start of the next. This gives `r format(n_sessions, big.mark = ",")` sessions, with a median length of `r median_session` songs. Their study reports two findings about sessions, namely that longer sessions have higher skip rates and that the skip rate changes little with the position of a song within the session. Note that they define a skip as a song played only very briefly, while I use the "next" button, so the levels are not directly comparable.
+
+Figure 6 shows that the first finding holds clearly for me. In sessions of 5 to 9 songs I skip about `r scales::percent(len_rates[["5-9"]], accuracy = 1)` of the songs, and in sessions of more than 50 songs about `r scales::percent(len_rates[["51+"]], accuracy = 1)`. The second finding holds only in part. The first song of a session is rarely skipped, since I usually choose it myself, and the skip rate rises over the first five to ten songs. After that, it levels off, as in Spotify's data. In other words, the skip rate in long sessions does not keep climbing as the session goes on, but is high almost from the start, which suggests browsing rather than listening. Because session length is ordered, the groups are shown in shades of a single blue rather than in unrelated colors.
+
+```{r fig-session, fig.cap = "Skip rate by the position of a song within a listening session, for sessions of different lengths (first 20 positions). A session ends when more than 60 seconds pass between two songs, following Brost et al. (2019).", fig.height = 2.4}
+# Label each line at its last position instead of using a legend
+session_labels <- session_rates |>
+  group_by(length_group) |>
+  slice_max(position, n = 1) |>
+  ungroup() |>
+  mutate(label = paste(length_group, "songs"))
+
+ggplot(session_rates, aes(position, rate, color = length_group)) +
+  geom_line(linewidth = 0.6) +
+  geom_point(size = 1.2) +
+  geom_text(data = session_labels, aes(label = label),
+            hjust = 0, nudge_x = 0.4, size = 3.2, color = "grey20") +
+  scale_color_manual(values = c("5-9" = "#9CC3E0", "10-20" = "#4A90C2",
+                                "21-50" = "#006AA7", "51+" = "#00385A"),
+                     guide = "none") +
+  scale_x_continuous(breaks = c(1, 5, 10, 15, 20),
+                     expand = expansion(add = c(0.5, 4.5))) +
+  scale_y_continuous(labels = scales::label_percent(),
+                     limits = c(0, 0.6), breaks = seq(0, 0.6, 0.1)) +
+  labs(x = "position of the song in the session",
+       y = "share of plays skipped")
+```
+
+## Getting tired of songs
+
+My first intuition was that I skip songs because I have heard them too many times. A naive comparison suggests the opposite. Among songs that came on by themselves on the phone, the skip rate falls from about 19% for songs I had never heard to about 6% for songs I had already played more than 100 times. This comparison is misleading, however, because the songs I love are exactly the ones I play many times and rarely skip.
+
+A fairer test compares each song with itself. Figure 7 follows the `r n_distinct(filter(autoplay, n() >= 30, .by = song)$song)` songs that came on by themselves at least 30 times, and splits the life of each song into ten equal parts, from its first to its last appearance. The skip rate rises steadily over a song's life and more than doubles from the first tenth to the last. I do get tired of songs, but slowly, over many plays, until they disappear from my listening.
+
+```{r fig-life, fig.cap = "Skip rate over the life of a song, for songs that came on by themselves on my phone at least 30 times. Each song's appearances are split into ten equal parts; the band shows a 95% confidence interval.", fig.height = 2.2}
+life <- autoplay |>
+  group_by(song) |>
+  filter(n() >= 30) |>
+  mutate(part = ceiling(row_number() / n() * 10)) |>
+  ungroup() |>
+  group_by(part) |>
+  summarise(rate = mean(skip), n = n(), .groups = "drop") |>
+  mutate(se = sqrt(rate * (1 - rate) / n))
+
+ggplot(life, aes(part, rate)) +
+  geom_ribbon(aes(ymin = rate - 1.96 * se, ymax = rate + 1.96 * se),
+              fill = blue, alpha = 0.15) +
+  geom_line(color = blue, linewidth = 0.7) +
+  geom_point(color = blue, size = 1.8) +
+  scale_x_continuous(breaks = 1:10,
+                     labels = c("first\ntenth", 2:9, "last\ntenth")) +
+  scale_y_continuous(labels = scales::label_percent(), limits = c(0, NA)) +
+  labs(x = "part of the song's life on my phone",
+       y = "share of plays skipped")
+```
+
+The time since I last heard a song also matters (Figure 8). If a song comes back less than an hour after it last played, I skip it more often than if it returns a few hours or days later. A very long pause also raises the skip rate, probably because songs I have not heard for more than a year are often songs I have outgrown. The resulting U-shape suggests that repetition is welcome, but only at the right distance.
+
+```{r fig-gap, fig.cap = "Skip rate by time since the same song last played, for songs that came on by themselves on my phone, with 95% confidence intervals.", fig.height = 2.3}
+gap_levels <- c("< 1\nhour", "1-6\nhours", "6-24\nhours", "1-7\ndays",
+                "1-4\nweeks", "1-12\nmonths", "> 1\nyear")
+
+autoplay |>
+  filter(!is.na(hours_since)) |>
+  mutate(gap = cut(hours_since,
+                   breaks = c(0, 1, 6, 24, 24 * 7, 24 * 30, 24 * 365, Inf),
+                   labels = gap_levels, include.lowest = TRUE)) |>
+  group_by(gap) |>
+  summarise(rate = mean(skip), n = n(), .groups = "drop") |>
+  mutate(se = sqrt(rate * (1 - rate) / n)) |>
+  ggplot(aes(gap, rate)) +
+  geom_col(fill = "#B9D3E8", width = 0.65) +
+  geom_errorbar(aes(ymin = rate - 1.96 * se, ymax = rate + 1.96 * se),
+                width = 0.2, color = "grey30") +
+  scale_y_continuous(labels = scales::label_percent(),
+                     expand = expansion(mult = c(0, 0.05))) +
+  labs(x = "time since the song last played", y = "share of plays skipped")
+```
+
+# Conclusion
+
+The analysis shows that my skips follow clear patterns, and that the strongest predictor is what happened just before a song started. Songs I choose myself are almost never skipped, whereas a skip is very often followed by another one within a couple of seconds, as I browse for something to play. The context of the play matters as well, since I skip more on my phone, with shuffle on, and in the early morning and early evening. Over the years, my skipping on the phone has also fallen from about a third of all songs to between a fifth and a quarter.
+
+I also found evidence that I get tired of songs, although not in the way I expected. A comparison across songs hides the effect, because my favorites are both played often and rarely skipped. When each song is instead followed over its own life, the skip rate more than doubles from its first plays to its last. Songs that return within an hour of their last play are also skipped more often.
+
+When compared with Spotify's large-scale session data (Brost et al., 2019), my history confirms that skips cluster together and that long sessions contain more skips. The main difference is that my sessions start with a song I rarely skip, because I usually choose it myself.
+
+Since this is a case study of a single listener, the results describe my own habits and cannot be generalized to other users. The data also do not record *why* I pressed "next", and the device is missing for part of the plays from 2022 onwards. The same analysis could, however, be repeated by anyone who requests their own streaming history from Spotify.
+
+# References {.unnumbered}
+
+Brost, B., Mehrotra, R. and Jehan, T. (2019). The Music Streaming Sessions Dataset. In *Proceedings of The Web Conference 2019 (WWW '19)*. <https://arxiv.org/abs/1901.09851>
+
+Spotify (n.d.). *Understanding my data*. Spotify Support. <https://support.spotify.com/uk/article/understanding-my-data/>
+
+# Appendix: AI Contribution Statement {.unnumbered}
+
+Claude (Anthropic) was used as an assistant in this project. It helped explore the data, wrote a first version of the R code for the data preparation and the figures, and helped draft the text in English. I chose the research question, reviewed and edited all code and text, and checked the results.
